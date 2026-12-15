@@ -1,6 +1,5 @@
 package eu.kanade.tachiyomi.animeextension.en.aniflix
 
-import android.content.Context
 import android.content.SharedPreferences
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -21,6 +20,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
@@ -266,16 +266,44 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
     private fun subtitleTracks(source: JsonObject, pref: String): List<Track> {
         if (pref == PREF_SUB_NONE) return emptyList()
         val array = source["subtitles"] as? JsonArray ?: return emptyList()
+        val seen = mutableSetOf<String>()
         val all = array.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
             val url = obj.string("src") ?: return@mapNotNull null
-            val code = obj.string("lang") ?: obj.string("label") ?: "und"
-            Track(url, code)
+            if (!seen.add(url)) return@mapNotNull null
+            Track(url, languageCode(obj.string("lang"), obj.string("label")))
         }
         if (all.isEmpty() || pref == PREF_SUB_AUTO) return all
         val preferred = all.filter { it.lang.equals(pref, true) }
         if (preferred.isEmpty()) return all
         return preferred + all.filterNot { it.lang.equals(pref, true) }
+    }
+
+    private fun languageCode(code: String?, label: String?): String {
+        val text = (label ?: "").lowercase(Locale.US)
+        val fromLabel = when {
+            text.contains("arabic") || text.contains("\u0627\u0644\u0639\u0631\u0628\u064a\u0629") -> "ar"
+            text.contains("english") -> "en"
+            text.contains("french") -> "fr"
+            text.contains("german") -> "de"
+            text.contains("spanish") -> "es"
+            text.contains("italian") -> "it"
+            text.contains("portuguese") -> "pt"
+            text.contains("russian") -> "ru"
+            text.contains("hindi") -> "hi"
+            text.contains("indonesian") -> "id"
+            text.contains("malay") -> "ms"
+            text.contains("thai") -> "th"
+            text.contains("vietnamese") -> "vi"
+            text.contains("chinese") -> "zh"
+            text.contains("japanese") -> "ja"
+            text.contains("polish") -> "pl"
+            text.contains("turkish") -> "tr"
+            else -> null
+        }
+        if (fromLabel != null) return fromLabel
+        val trimmed = code?.trim()?.lowercase(Locale.US)
+        return if (trimmed != null && trimmed.length in 2..3) trimmed else "und"
     }
 
     private fun subtitleSummary(tracks: List<Track>, pref: String): String {
@@ -431,28 +459,34 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
 
     // ============================== Preferences ==============================
 
-    private var screenContext: Context? = null
+    private var screenContext: Any? = null
 
-    private val appContext: Context?
+    private val appContext: Any?
         get() = screenContext ?: runCatching {
             val injekt = Class.forName("uy.kohesive.injekt.Injekt")
             val instance = injekt.getField("INSTANCE").get(null)
             val method = injekt.methods.firstOrNull {
                 it.parameterCount == 1 && (it.name == "resolve" || it.name == "get")
             }
-            method?.invoke(instance, android.app.Application::class) as? Context
+            method?.invoke(instance, android.app.Application::class)
         }.getOrNull()
 
     private val preferences: SharedPreferences?
         get() = runCatching {
-            appContext?.getSharedPreferences("source_$id", Context.MODE_PRIVATE)
+            val context = appContext ?: return@runCatching null
+            val method = context.javaClass.getMethod(
+                "getSharedPreferences",
+                String::class.java,
+                Integer.TYPE,
+            )
+            method.invoke(context, "source_$id", 0) as? SharedPreferences
         }.getOrNull()
 
     private fun pref(key: String, defaultValue: String): String =
         runCatching { preferences?.getString(key, defaultValue) }.getOrNull() ?: defaultValue
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        screenContext = screen.context.applicationContext
+        screenContext = screen.context
 
         ListPreference(screen.context).apply {
             key = PREF_AUDIO_KEY
