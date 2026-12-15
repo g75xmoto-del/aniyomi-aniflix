@@ -25,6 +25,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.Headers
+import okhttp3.OkHttpClient
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -34,6 +35,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
 
@@ -60,8 +62,15 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
             .build()
     }
 
-    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+    override val client: OkHttpClient = network.cloudflareClient.newBuilder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    override fun headersBuilder(): Headers.Builder = Headers.Builder()
+        .add("User-Agent", USER_AGENT)
         .add("Accept", "application/json, text/plain, */*")
+        .add("Accept-Language", "en-US,en;q=0.9,ar;q=0.8")
         .add("Origin", SITE_URL)
         .add("Referer", "$SITE_URL/")
 
@@ -72,8 +81,20 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
         return GET("$apiUrl/api/home/spotlights?limit=$PAGE_SIZE&offset=$offset", headers)
     }
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
-        val root = json.parseToJsonElement(response.body!!.string()).jsonObject
+    override suspend fun getPopularAnime(page: Int): AnimesPage {
+        val offset = (page - 1) * PAGE_SIZE
+        return firstPage(
+            listOf(
+                "$apiUrl/api/home/spotlights?limit=$PAGE_SIZE&offset=$offset",
+                "$apiUrl/api/aniflix/latest?page=$page&limit=$PAGE_SIZE",
+            ),
+        ) { root -> if (root.containsKey("items")) parseLatest(root) else parseSpotlights(root) }
+    }
+
+    override fun popularAnimeParse(response: Response): AnimesPage =
+        parseSpotlights(json.parseToJsonElement(response.body!!.string()).jsonObject)
+
+    private fun parseSpotlights(root: JsonObject): AnimesPage {
         val data = root["data"] as? JsonArray ?: return AnimesPage(emptyList(), false)
         val animes = data.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
@@ -99,8 +120,20 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
     override fun latestUpdatesRequest(page: Int): Request =
         GET("$apiUrl/api/aniflix/latest?page=$page&limit=$PAGE_SIZE", headers)
 
-    override fun latestUpdatesParse(response: Response): AnimesPage {
-        val root = json.parseToJsonElement(response.body!!.string()).jsonObject
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
+        val offset = (page - 1) * PAGE_SIZE
+        return firstPage(
+            listOf(
+                "$apiUrl/api/aniflix/latest?page=$page&limit=$PAGE_SIZE",
+                "$apiUrl/api/home/spotlights?limit=$PAGE_SIZE&offset=$offset",
+            ),
+        ) { root -> if (root.containsKey("items")) parseLatest(root) else parseSpotlights(root) }
+    }
+
+    override fun latestUpdatesParse(response: Response): AnimesPage =
+        parseLatest(json.parseToJsonElement(response.body!!.string()).jsonObject)
+
+    private fun parseLatest(root: JsonObject): AnimesPage {
         val items = root["items"] as? JsonArray ?: return AnimesPage(emptyList(), false)
         val animes = items.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
@@ -370,11 +403,37 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
 
     // ============================== Utilities ==============================
 
+    private suspend fun firstPage(urls: List<String>, parse: (JsonObject) -> AnimesPage): AnimesPage {
+        var failure: Exception? = null
+        for (url in urls) {
+            try {
+                val page = parse(fetchJson(url).jsonObject)
+                if (page.animes.isNotEmpty()) return page
+            } catch (e: Exception) {
+                failure = e
+            }
+        }
+        failure?.let { throw it }
+        return AnimesPage(emptyList(), false)
+    }
+
     private suspend fun fetchJson(url: String): JsonElement {
         val response = client.newCall(GET(url, headers)).await()
-        if (!response.isSuccessful) throw Exception("HTTP ${response.code} for $url")
-        return json.parseToJsonElement(response.body!!.string())
+        val body = response.body!!.string()
+        if (!response.isSuccessful) {
+            throw Exception("HTTP ${response.code} from ${hostOf(url)}")
+        }
+        val trimmed = body.trimStart()
+        if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+            throw Exception(
+                "The site returned a web page instead of data (${hostOf(url)}). " +
+                    "Its bot protection is blocking the app: open aniflix.uno in Aniyomi's WebView once, then pull to refresh.",
+            )
+        }
+        return json.parseToJsonElement(body)
     }
+
+    private fun hostOf(url: String): String = runCatching { java.net.URI(url).host }.getOrNull() ?: url
 
     private var aidLookup: Map<Long, Long>? = null
 
@@ -519,6 +578,9 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
 
     companion object {
         private const val SITE_URL = "https://aniflix.uno"
+        private const val USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val PAGE_SIZE = 24
         private const val EPISODE_PAGE_SIZE = 500
         private const val MAX_EPISODES = 6000
