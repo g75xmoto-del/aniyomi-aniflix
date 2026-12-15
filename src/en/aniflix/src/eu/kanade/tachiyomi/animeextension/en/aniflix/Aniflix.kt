@@ -1,6 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.en.aniflix
 
-import android.app.Application
+import android.content.Context
 import android.content.SharedPreferences
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -9,6 +9,7 @@ import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
@@ -28,8 +29,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -48,10 +47,6 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private val apiUrl = "https://api.aniflix.uno"
 
-    private val preferences: SharedPreferences by lazy {
-        Injekt.get<Application>().getSharedPreferences("source_$id", 0x0000)
-    }
-
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -60,8 +55,8 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private val videoHeaders: Headers by lazy {
         Headers.Builder()
-            .add("Origin", baseUrl)
-            .add("Referer", "$baseUrl/")
+            .add("Origin", SITE_URL)
+            .add("Referer", "$SITE_URL/")
             .build()
     }
 
@@ -83,12 +78,11 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
         val animes = data.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
             val anilistId = obj.long("anilist_id") ?: obj.long("id")
-            val aid = obj.long("aid")
             val title = obj.obj("title")?.let { t ->
                 t.string("english") ?: t.string("userPreferred") ?: t.string("romaji")
             } ?: obj.string("name") ?: return@mapNotNull null
             SAnime.create().apply {
-                url = animeUrl(aid, anilistId)
+                url = animeUrl(obj.long("aid"), anilistId)
                 this.title = title
                 thumbnail_url = obj.obj("coverImage")?.let { it.string("extraLarge") ?: it.string("large") }
                     ?: obj.string("poster")
@@ -110,11 +104,9 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
         val items = root["items"] as? JsonArray ?: return AnimesPage(emptyList(), false)
         val animes = items.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
-            val anilistId = obj.long("anilist_id")
-            val aid = obj.long("aid")
             val title = obj.string("name") ?: return@mapNotNull null
             SAnime.create().apply {
-                url = animeUrl(aid, anilistId)
+                url = animeUrl(obj.long("aid"), obj.long("anilist_id"))
                 this.title = title
                 thumbnail_url = obj.string("poster") ?: obj.string("banner")
                 description = obj.string("synopsis")?.cleanHtml()
@@ -176,7 +168,6 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
         thumbnail_url = stringList("poster").firstOrNull() ?: stringList("banner").firstOrNull()
         author = string("studio")
         artist = stringList("producers").joinToString(", ").ifBlank { null }
-        initialized = false
     }
 
     override fun getAnimeUrl(anime: SAnime): String = anime.url
@@ -236,7 +227,8 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
     override suspend fun getVideoList(episode: SEpisode): List<Video> {
         val anilistId = episode.url.substringBefore('|')
         val epNo = episode.url.substringAfter('|', "1")
-        val audio = preferences.getString(PREF_AUDIO_KEY, PREF_AUDIO_DEFAULT) ?: PREF_AUDIO_DEFAULT
+        val audio = pref(PREF_AUDIO_KEY, PREF_AUDIO_DEFAULT)
+        val subtitlePref = pref(PREF_SUB_KEY, PREF_SUB_DEFAULT)
 
         val candidates = fetchCandidates(anilistId, epNo, audio)
         if (candidates.isEmpty()) throw Exception("No servers found for episode $epNo")
@@ -250,15 +242,50 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
             val raw = source.string("streamUrl") ?: source.string("url") ?: continue
             val streamUrl = if (raw.startsWith("http")) raw else apiUrl + raw
             val serverName = candidate.alias ?: candidate.label ?: candidate.provider ?: "Server $attempts"
-            val quality = "$serverName (${candidate.language ?: audio})"
+            val tracks = subtitleTracks(source, subtitlePref)
+            val quality = buildString {
+                append(serverName)
+                append(" (")
+                append(candidate.language ?: audio)
+                append(")")
+                if (tracks.isNotEmpty()) {
+                    append(" · ")
+                    append(subtitleSummary(tracks, subtitlePref))
+                }
+            }
             if (videos.containsKey(quality)) continue
-            videos[quality] = Video(streamUrl, quality, streamUrl, videoHeaders)
+            videos[quality] = Video(streamUrl, quality, streamUrl, videoHeaders, tracks)
         }
 
         if (videos.isEmpty()) {
             throw Exception("Every available server for episode $epNo is embed-only right now. Try another episode or the web player.")
         }
         return videos.values.toList()
+    }
+
+    private fun subtitleTracks(source: JsonObject, pref: String): List<Track> {
+        if (pref == PREF_SUB_NONE) return emptyList()
+        val array = source["subtitles"] as? JsonArray ?: return emptyList()
+        val all = array.mapNotNull { element ->
+            val obj = element as? JsonObject ?: return@mapNotNull null
+            val url = obj.string("src") ?: return@mapNotNull null
+            val code = obj.string("lang") ?: obj.string("label") ?: "und"
+            Track(url, code)
+        }
+        if (all.isEmpty() || pref == PREF_SUB_AUTO) return all
+        val preferred = all.filter { it.lang.equals(pref, true) }
+        if (preferred.isEmpty()) return all
+        return preferred + all.filterNot { it.lang.equals(pref, true) }
+    }
+
+    private fun subtitleSummary(tracks: List<Track>, pref: String): String {
+        val labels = tracks.map { it.lang }.distinct()
+        val head = if (pref != PREF_SUB_AUTO && labels.any { it.equals(pref, true) }) {
+            pref.uppercase(Locale.US)
+        } else {
+            labels.first().uppercase(Locale.US)
+        }
+        return "$head subs (${labels.size})"
     }
 
     private data class Candidate(
@@ -404,7 +431,29 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
 
     // ============================== Preferences ==============================
 
+    private var screenContext: Context? = null
+
+    private val appContext: Context?
+        get() = screenContext ?: runCatching {
+            val injekt = Class.forName("uy.kohesive.injekt.Injekt")
+            val instance = injekt.getField("INSTANCE").get(null)
+            val method = injekt.methods.firstOrNull {
+                it.parameterCount == 1 && (it.name == "resolve" || it.name == "get")
+            }
+            method?.invoke(instance, android.app.Application::class) as? Context
+        }.getOrNull()
+
+    private val preferences: SharedPreferences?
+        get() = runCatching {
+            appContext?.getSharedPreferences("source_$id", Context.MODE_PRIVATE)
+        }.getOrNull()
+
+    private fun pref(key: String, defaultValue: String): String =
+        runCatching { preferences?.getString(key, defaultValue) }.getOrNull() ?: defaultValue
+
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        screenContext = screen.context.applicationContext
+
         ListPreference(screen.context).apply {
             key = PREF_AUDIO_KEY
             title = "Preferred audio"
@@ -414,7 +463,21 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
             summary = "%s"
 
             setOnPreferenceChangeListener { _, newValue ->
-                preferences.edit().putString(PREF_AUDIO_KEY, newValue as String).apply()
+                preferences?.edit()?.putString(PREF_AUDIO_KEY, newValue as String)?.apply()
+                true
+            }
+        }.also(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_SUB_KEY
+            title = "Preferred subtitles"
+            entries = PREF_SUB_ENTRIES
+            entryValues = PREF_SUB_VALUES
+            setDefaultValue(PREF_SUB_DEFAULT)
+            summary = "%s"
+
+            setOnPreferenceChangeListener { _, newValue ->
+                preferences?.edit()?.putString(PREF_SUB_KEY, newValue as String)?.apply()
                 true
             }
         }.also(screen::addPreference)
@@ -431,6 +494,13 @@ class Aniflix : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val PREF_AUDIO_DEFAULT = "sub"
         private val PREF_AUDIO_ENTRIES = arrayOf("Japanese (sub)", "English (dub)", "Hindi")
         private val PREF_AUDIO_VALUES = arrayOf("sub", "dub", "hindi")
+
+        private const val PREF_SUB_KEY = "pref_subtitle_language"
+        private const val PREF_SUB_DEFAULT = "ar"
+        private const val PREF_SUB_AUTO = "auto"
+        private const val PREF_SUB_NONE = "off"
+        private val PREF_SUB_ENTRIES = arrayOf("Arabic", "English", "Site default", "None")
+        private val PREF_SUB_VALUES = arrayOf("ar", "en", PREF_SUB_AUTO, PREF_SUB_NONE)
 
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private val BR_TAG = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
