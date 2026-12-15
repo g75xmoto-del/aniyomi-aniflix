@@ -54,11 +54,31 @@ jobs:
           name: aniflix-apk
           path: src/en/aniflix/build/outputs/apk/release/*.apk
 
+      - name: Publish extension repo index
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          RUN="${{ github.run_number }}"
+          APK=$(ls src/en/aniflix/build/outputs/apk/release/*.apk | head -1)
+          APKNAME=$(basename "$APK")
+          BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/repo"
+          mkdir -p repo-out
+          cp "$APK" "repo-out/$APKNAME"
+          cp icon.png repo-out/icon.png
+          python3 tools/make_index.py "$RUN" "$APKNAME" "$BASE" > repo-out/index.min.json
+          cat repo-out/index.min.json
+          cd repo-out
+          git init -q -b repo
+          git add -A
+          git -c user.email="ci@users.noreply.github.com" -c user.name="github-actions" commit -qm "repo v14.$RUN"
+          git push --force "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo:repo
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.${{ github.run_number }}
-          name: Aniflix extension v1.${{ github.run_number }}
+          tag_name: v14.${{ github.run_number }}
+          name: Aniflix extension v14.${{ github.run_number }}
           body: |
-            Aniyomi extension for aniflix.uno (browse, latest, search, details, episodes, HLS playback).
+            Aniyomi extension for aniflix.uno (browse, latest, search, details, episodes, HLS playback, Arabic subtitles).
           files: src/en/aniflix/build/outputs/apk/release/*.apk

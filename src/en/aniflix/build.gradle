@@ -1,7 +1,7 @@
 ext {
     extName = 'Aniflix'
     extClass = '.Aniflix'
-    extVersionCode = 1
+    extVersionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInteger()
     baseUrl = 'https://aniflix.uno'
     isNsfw = false
 }
