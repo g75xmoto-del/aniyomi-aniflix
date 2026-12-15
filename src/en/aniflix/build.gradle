@@ -1,6 +1,6 @@
 ext {
     extName = 'Aniflix'
-    extClass = '.AniflixFactory'
+    extClass = '.Aniflix'
     extVersionCode = 1
     baseUrl = 'https://aniflix.uno'
     isNsfw = false
