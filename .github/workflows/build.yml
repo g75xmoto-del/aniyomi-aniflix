@@ -1,0 +1,57 @@
+name: Build Aniflix extension
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-32" "build-tools;32.0.0" "platform-tools"
+
+      - name: Build release APK
+        env:
+          KEY_STORE_PASSWORD: aniflix-ext-keystore
+          ALIAS: aniflix
+          KEY_PASSWORD: aniflix-ext-keystore
+        run: |
+          chmod +x gradlew
+          ./gradlew :src:en:aniflix:assembleRelease --no-daemon --stacktrace
+
+      - name: Show APK
+        run: find src/en/aniflix/build/outputs -name '*.apk' -printf '%p %s bytes\n'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aniflix-apk
+          path: src/en/aniflix/build/outputs/apk/release/*.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: Aniflix extension v1.${{ github.run_number }}
+          body: |
+            Aniyomi extension for aniflix.uno (browse, latest, search, details, episodes, HLS playback).
+          files: src/en/aniflix/build/outputs/apk/release/*.apk

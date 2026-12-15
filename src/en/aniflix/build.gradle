@@ -1,0 +1,9 @@
+ext {
+    extName = 'Aniflix'
+    extClass = '.AniflixFactory'
+    extVersionCode = 1
+    baseUrl = 'https://aniflix.uno'
+    isNsfw = false
+}
+
+apply from: "$rootDir/common.gradle"
